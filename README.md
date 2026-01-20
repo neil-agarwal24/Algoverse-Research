@@ -129,22 +129,6 @@ This work supports research on:
 - **Training time**: ~24-48 hours per fold (NVIDIA A100/V100)
 - **Memory**: ~16-24 GB GPU RAM
 
-## Citation
-
-If you use this code, please cite:
-
-```bibtex
-@article{gilmore2025vessels,
-  title={Vessels hiding in plain sight: quantifying brain vascular morphology in anatomical MR images using deep learning},
-  author={Gilmore, Asa and Eshun, Anita Esi and Wu, Yue and Lee, Aaron Y and Rokem, Ariel},
-  journal={bioRxiv},
-  year={2025}
-}
-```
-
-## License
-
-This project builds upon the anat2vessels pipeline. Please refer to the original license terms.
 
 ## Contact
 
