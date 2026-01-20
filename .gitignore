@@ -1,0 +1,65 @@
+# Large data directories
+registered/
+nnUNet_preprocessed/
+nnUNet_raw/
+nnUNet_results/
+IXI_Dataset/
+COSTA-Dataset-v1/
+costa_inference/
+resampled_test/
+test_labels/
+test_labels_568/
+splits/
+splits_568/
+archive/
+
+# Large data files
+*.nii.gz
+*.pth
+*.pkl
+ref.nii.gz
+
+# Subject/data CSVs (contain file paths)
+matched_subjects.csv
+matching_report.csv
+inference_subjects.csv
+subjects_to_register.txt
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# Environment
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Logs
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
