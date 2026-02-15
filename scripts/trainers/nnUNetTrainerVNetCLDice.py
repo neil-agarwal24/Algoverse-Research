@@ -33,6 +33,7 @@ Results will be saved to:
 import numpy as np
 import torch
 from torch import nn
+from torch import autocast
 
 from nnunetv2.training.nnUNetTrainer.nnUNetTrainer import nnUNetTrainer
 
@@ -100,9 +101,13 @@ class nnUNetTrainerVNetCLDice(nnUNetTrainerCLDicePseudoDice):
         self.enable_deep_supervision = False
 
         # ---- Optimizer: AdamW (V-Net was designed for Adam, not SGD) ----
-        self.initial_lr = 1e-3
+        self.initial_lr = 3e-4
         self.weight_decay = 1e-4
         self.adamw_betas = (0.9, 0.999)
+
+        # ---- bf16 instead of fp16 (prevents NaN from fp16 overflow) ----
+        # GH200 supports bf16 natively; bf16 max = 3.4e38 vs fp16 max = 65504
+        self.grad_scaler = None  # Disable fp16 GradScaler
 
         # ---- clDice gradual ramp: OFF for first N epochs, then linear ramp ----
         # Avoids gradient explosion from sudden clDice activation
@@ -128,6 +133,8 @@ class nnUNetTrainerVNetCLDice(nnUNetTrainerCLDicePseudoDice):
         self.print_to_log_file(f"  Upsampling: stride-2 transposed conv")
         self.print_to_log_file(f"Deep supervision: DISABLED")
         self.print_to_log_file(f"Optimizer: AdamW (lr={self.initial_lr}, wd={self.weight_decay}, betas={self.adamw_betas})")
+        self.print_to_log_file(f"Precision: bf16 autocast (NO fp16 GradScaler)")
+        self.print_to_log_file(f"Grad clip: 1.0 (tight, NaN-safe)")
         self.print_to_log_file(f"LR schedule: CosineAnnealingLR (T_max={self.num_epochs}, no restarts)")
         self.print_to_log_file(f"clDice ramp: OFF epochs 0-{self.cldice_ramp_start - 1}, "
                                f"linear ramp {self.cldice_ramp_start}-{self.cldice_ramp_end} "
@@ -194,6 +201,90 @@ class nnUNetTrainerVNetCLDice(nnUNetTrainerCLDicePseudoDice):
             self.print_to_log_file(f"{'=' * 60}")
             self.print_to_log_file(f"")
 
+    def train_step(self, batch: dict) -> dict:
+        """NaN-safe train step with bf16 autocast and tight gradient clipping.
+
+        Key differences from parent:
+        - bf16 autocast (max 3.4e38) instead of fp16 (max 65504)
+        - Grad clip 1.0 (vs 12)
+        - NaN detection: skips weight update if loss is NaN/Inf
+        """
+        from nnunetv2.training.loss.dice import get_tp_fp_fn_tn
+
+        data = batch['data']
+        target = batch['target']
+
+        data = data.to(self.device, non_blocking=True)
+        if isinstance(target, list):
+            target = [i.to(self.device, non_blocking=True) for i in target]
+        else:
+            target = target.to(self.device, non_blocking=True)
+
+        self.optimizer.zero_grad(set_to_none=True)
+
+        # bf16 autocast — same speed as fp16 on GH200 but with fp32-like dynamic range
+        with autocast(self.device.type, enabled=True, dtype=torch.bfloat16) if self.device.type == 'cuda' else dummy_context():
+            output = self.network(data)
+            l = self.loss(output, target)
+
+        # NaN guard: if loss is NaN/Inf, skip this batch entirely
+        if not torch.isfinite(l):
+            self.print_to_log_file(f"WARNING: NaN/Inf loss detected at epoch {self.current_epoch}, skipping batch")
+            self.optimizer.zero_grad(set_to_none=True)
+            # Still need to return valid dict
+            return {'loss': float('nan')}
+
+        # No GradScaler needed for bf16
+        l.backward()
+        torch.nn.utils.clip_grad_norm_(self.network.parameters(), 1.0)
+        self.optimizer.step()
+
+        # Compute pseudo dice stats for training monitoring
+        with torch.no_grad():
+            output_for_dice = output
+            target_for_dice = target
+
+            axes = [0] + list(range(2, output_for_dice.ndim))
+
+            if self.label_manager.has_regions:
+                predicted_segmentation_onehot = (torch.sigmoid(output_for_dice) > 0.5).long()
+            else:
+                output_seg = output_for_dice.argmax(1)[:, None]
+                predicted_segmentation_onehot = torch.zeros(output_for_dice.shape, device=output_for_dice.device, dtype=torch.float32)
+                predicted_segmentation_onehot.scatter_(1, output_seg, 1)
+                del output_seg
+
+            if self.label_manager.has_ignore_label:
+                if not self.label_manager.has_regions:
+                    mask = (target_for_dice != self.label_manager.ignore_label).float()
+                    target_for_dice = target_for_dice.clone()
+                    target_for_dice[target_for_dice == self.label_manager.ignore_label] = 0
+                else:
+                    if target_for_dice.dtype == torch.bool:
+                        mask = ~target_for_dice[:, -1:]
+                    else:
+                        mask = 1 - target_for_dice[:, -1:]
+                    target_for_dice = target_for_dice[:, :-1]
+            else:
+                mask = None
+
+            tp, fp, fn, _ = get_tp_fp_fn_tn(predicted_segmentation_onehot, target_for_dice, axes=axes, mask=mask)
+
+            tp_hard = tp.detach().cpu().numpy()
+            fp_hard = fp.detach().cpu().numpy()
+            fn_hard = fn.detach().cpu().numpy()
+
+            if not self.label_manager.has_regions:
+                tp_hard = tp_hard[1:]
+                fp_hard = fp_hard[1:]
+                fn_hard = fn_hard[1:]
+
+            self.train_tp_accumulator.append(tp_hard)
+            self.train_fp_accumulator.append(fp_hard)
+            self.train_fn_accumulator.append(fn_hard)
+
+        return {'loss': l.detach().cpu().numpy()}
+
     @staticmethod
     def build_network_architecture(plans_manager, dataset_json, configuration_manager,
                                    num_input_channels, enable_deep_supervision: bool = True):
@@ -255,7 +346,7 @@ class nnUNetTrainerVNetCLDice(nnUNetTrainerCLDicePseudoDice):
         else:
             target = target.to(self.device, non_blocking=True)
 
-        with torch.autocast(self.device.type, enabled=True) if self.device.type == 'cuda' else dummy_context():
+        with torch.autocast(self.device.type, enabled=True, dtype=torch.bfloat16) if self.device.type == 'cuda' else dummy_context():
             output = self.network(data)
             del data
             l = self.loss(output, target)
