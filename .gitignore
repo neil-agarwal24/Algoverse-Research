@@ -1,0 +1,24 @@
+# Large data files
+nnUNet_preprocessed/*/nnUNetPlans_2d/
+nnUNet_preprocessed/*/nnUNetPlans_3d_fullres/
+nnUNet_preprocessed/*/gt_segmentations/
+nnUNet_raw/*/imagesTr/
+nnUNet_raw/*/imagesTs/
+nnUNet_raw/*/labelsTr/
+
+# Training outputs (checkpoints are huge)
+nnUNet_results/*/nnUNetTrainerVNetCLDice__*/fold_*/checkpoint_*.pth
+nnUNet_results/*/nnUNetTrainerVNetCLDice__*/fold_*/progress.png
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.eggs/
+
+# Environment
+.env
+*.log
+.ipynb_checkpoints/
+*.py.backup
