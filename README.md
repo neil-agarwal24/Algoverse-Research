@@ -1,141 +1,162 @@
-# Brain Vessel Segmentation with Confidence Intervals
+# Brain Vessel Segmentation with nnU-Net + clDice
 
-Deep learning pipeline for brain vessel segmentation from anatomical MRI (T1w + T2w) with topology-preserving clDice loss and confidence calibration.
+Deep learning pipeline for brain vessel segmentation from anatomical MRI (T1w + T2w) using a topology-preserving clDice loss on nnU-Net v2.1.
 
-## Overview
+## Quick Start
 
-This repository implements an enhanced brain vessel segmentation pipeline building on the [anat2vessels](https://www.biorxiv.org/content/10.1101/2025.05.06.652518v1) methodology with the following research contributions:
+```bash
+# 1. Clone repo
+git clone https://github.com/neil-agarwal24/Algoverse-Research.git
+cd Algoverse-Research
 
-- **Topology-preserving clDice loss**: Enhanced loss function for maintaining vessel connectivity
-- **Training pseudo-dice monitoring**: Overfitting detection for pseudo-label training
-- **Boundary-aware sampling**: Improved learning at vessel edges
-- **Lesion-aware sampling**: 50% foreground oversampling for rare structures
+# 2. Install PyTorch (adjust cu128 for your CUDA version)
+pip install torch==2.7.0 torchvision==0.22.0 --index-url https://download.pytorch.org/whl/cu128
 
-### Planned Enhancements (In Development)
-- Encoder pretraining via image reconstruction (autoencoder)
-- Adversarial training for robustness (FGSM/PGD)
-- Confidence calibration (temperature scaling, spatial calibration)
-- Uncertainty quantification (ECE, Brier score)
+# 3. Install all dependencies (pinned versions)
+pip install -r requirements.txt
+
+# 4. Optional: flash attention for faster training
+pip install flash-attn==2.7.4.post1 --no-build-isolation
+```
+
+### Tested Environment
+
+| Component | Version |
+|-----------|---------|
+| Python | 3.10.12 |
+| PyTorch | 2.7.0 |
+| CUDA | 12.8 |
+| cuDNN | 9.8.0 |
+| nnU-Net | 2.1 |
+| GPU | NVIDIA GH200 (98 GB VRAM) |
 
 ## Architecture
 
-- **Model**: nnU-Net ResEncUNet-L (3D)
-- **Input**: Dual-channel (T1w + T2w MRI)
-- **Output**: Binary vessel segmentation with calibrated probabilities
-- **Loss**: Cross-Entropy + Dice + Soft clDice (weights: 1.0, 1.0, 0.8)
+- **Model**: ResidualEncoderUNet (3D) — 6 stages, 102.4M parameters
+- **Features**: [32, 64, 128, 256, 320, 320]
+- **Input**: Dual-channel (T1w + T2w MRI), patch size [128, 256, 256]
+- **Output**: Binary vessel segmentation
+- **Batch size**: 4
+
+Architecture is configured in `configs/nnUNetResEncUNetPlans.json`.
+
+## Training Configuration (v4)
+
+| Parameter | Value |
+|-----------|-------|
+| Optimizer | AdamW (lr=3e-4, wd=1e-4) |
+| LR Schedule | CosineAnnealingLR (T_max=1000, eta_min=1e-7) |
+| Loss | CE + Dice + clDice (weights: 1.0, 1.0, 0.5) |
+| clDice warmup | Linear ramp epochs 30→80 |
+| Foreground oversampling | 67% |
+| Gradient clipping | max_norm=1.0 |
+| Max epochs | 1000 |
+| Early stopping | patience=100, min_epochs=250 |
+
+Training hyperparameters are in `scripts/trainers/nnUNetTrainerCLDicePseudoDice.py` (lines 183–211).
 
 ## Repository Structure
 
 ```
 .
+├── train.py                          # Training entry point (replaces nnUNetv2_train)
+├── predict.py                        # Inference entry point (replaces nnUNetv2_predict)
+├── requirements.txt                  # Pinned package versions
+├── configs/                          # Version-controlled nnU-Net configs
+│   ├── nnUNetResEncUNetPlans.json    # Architecture + patch/batch config
+│   ├── dataset.json                  # Labels, channels, class weights
+│   ├── dataset_fingerprint.json      # Dataset intensity statistics
+│   └── splits_final.json            # Train/val split
 ├── scripts/
 │   ├── trainers/
-│   │   ├── nnUNetTrainerCLDicePseudoDice.py  # Main trainer with clDice
-│   │   ├── nnUNetTrainerPseudoDice.py        # Baseline with monitoring
-│   │   └── soft_cldice_loss.py                # clDice implementation
-│   ├── registration.py                        # MRI registration pipeline
-│   ├── create_nnunet_dataset.py              # Dataset creation
-│   ├── match_subjects.py                     # Subject matching (T1/T2/MRA)
-│   ├── sanity_check_training.py              # Pre-training validation
-│   └── ...                                    # Additional preprocessing
-├── _anat2vessels_README.md                    # Original anat2vessels docs
-└── setup_env.sh                               # Environment setup
+│   │   ├── nnUNetTrainerCLDicePseudoDice.py  # Custom trainer (AdamW, clDice, etc.)
+│   │   ├── soft_cldice_loss.py               # Soft clDice loss implementation
+│   │   └── nnunet_patches.py                 # Runtime patches (PyTorch 2.7 compat)
+│   ├── plot_comparison.py            # Training curve visualization
+│   ├── create_nnunet_dataset.py      # Dataset creation from raw MRI
+│   ├── registration.py               # MRI registration pipeline
+│   ├── match_subjects.py             # T1/T2/MRA subject matching
+│   └── ...
+└── _anat2vessels_README.md           # Original anat2vessels reference
 ```
-
-## Installation
-
-```bash
-# Clone repository
-git clone https://github.com/neil-agarwal24/Algoverse-Research.git
-cd Algoverse-Research
-
-# Set up environment
-bash setup_env.sh
-
-# Install nnU-Net (required)
-pip install nnunetv2
-```
-
-## Data Requirements
-
-This pipeline requires:
-- **T1-weighted MRI** (anatomical)
-- **T2-weighted MRI** (anatomical)
-- **MRA scans** (for generating ground truth vessel masks via COSTA)
-
-Data is NOT included in this repository. Download instructions:
-- IXI Dataset: https://brain-development.org/ixi-dataset/
-- COSTA vessel masks: Use COSTA segmentation tool on MRA
 
 ## Usage
 
-### 1. Preprocessing
+### Training
 
 ```bash
-# Match T1/T2/MRA subjects
-python scripts/match_subjects.py
+# Standard training
+python train.py --data /path/to/COSTA-NEW
 
-# Register images to MRA space
-python scripts/registration.py
+# Continue from checkpoint
+python train.py --data /path/to/COSTA-NEW --continue_training
 
-# Create nnU-Net dataset
-python scripts/create_nnunet_dataset.py
+# Validation only
+python train.py --data /path/to/COSTA-NEW --val
 ```
 
-### 2. Training
+The `--data` directory must contain:
+```
+COSTA-NEW/
+├── nnUNet_preprocessed/Dataset003_BrainVessels568/   # Preprocessed .b2nd data
+├── nnUNet_raw/Dataset003_BrainVessels568/            # Raw NIfTI images
+└── nnUNet_results/                                    # Checkpoints & logs (created)
+```
+
+Config files from `configs/` are automatically synced to the data directory if missing.
+
+### Inference
 
 ```bash
-# Train with clDice loss (recommended)
-nnUNetv2_train DATASET_ID 3d_fullres FOLD \
-  -tr nnUNetTrainerCLDicePseudoDice \
-  -p nnUNetResEncUNetLPlans
+python predict.py --data /path/to/COSTA-NEW -i INPUT_DIR -o OUTPUT_DIR
 
-# Train baseline (standard Dice only)
-nnUNetv2_train DATASET_ID 3d_fullres FOLD \
-  -tr nnUNetTrainerPseudoDice \
-  -p nnUNetResEncUNetLPlans
+# With test-time augmentation
+python predict.py --data /path/to/COSTA-NEW -i INPUT_DIR -o OUTPUT_DIR --tta
 ```
 
-### 3. Inference
+### Monitoring Training
 
 ```bash
-nnUNetv2_predict -d DATASET_ID -i INPUT_FOLDER -o OUTPUT_FOLDER \
-  -tr nnUNetTrainerCLDicePseudoDice -c 3d_fullres \
-  -p nnUNetResEncUNetLPlans -f 0 1 2 3 4
+# Plot training curves
+python scripts/plot_comparison.py --data /path/to/COSTA-NEW
+
+# Tail the training log
+tail -f /path/to/COSTA-NEW/training_v4.log
 ```
 
-## Key Features
+## How It Works
+
+**No library modifications required.** All customizations are applied at runtime:
+
+1. `train.py` applies monkey-patches (PyTorch 2.7 compat, blosc2 dataset loading) before importing nnU-Net
+2. Registers custom trainer & loss modules in `sys.modules`
+3. Loads architecture config from `configs/nnUNetResEncUNetPlans.json`
+4. Instantiates trainer directly (bypasses nnU-Net CLI class lookup)
+
+The trainer overrides nnU-Net defaults:
+- SGD → **AdamW** with cosine LR scheduling
+- Standard Dice+CE → **Dice + CE + clDice** with warmup
+- Default augmentation → **stronger rotation/scale/noise** for vessel structures
+
+## Data Requirements
+
+- **T1-weighted MRI** (anatomical)
+- **T2-weighted MRI** (anatomical)
+- **MRA scans** (for generating ground truth vessel masks via COSTA)
+- Dataset: IXI (https://brain-development.org/ixi-dataset/)
+
+## Key Concepts
 
 ### clDice Loss (Topology Preservation)
-The soft clDice loss computes vessel skeletons using morphological operations and optimizes for centerline overlap, ensuring vessel continuity and connectivity.
+Soft clDice computes vessel skeletons via iterative morphological operations and optimizes for centerline overlap — preserving vessel connectivity that standard Dice misses.
 
-### Overfitting Detection
-Training pseudo-dice is computed on each training batch and compared to validation dice. Large gaps (>0.1) indicate overfitting to noisy pseudo-labels.
-
-### Boundary-Aware Sampling
-Forces the model to sample patches near vessel boundaries where segmentation is most challenging.
-
-## Research Context
-
-This work supports research on:
-1. **Confidence calibration** for medical image segmentation
-2. **Adversarial robustness** across scanner/protocol variations
-3. **Encoder pretraining** for limited labeled data scenarios
-4. **Uncertainty quantification** for clinical decision support
-
-## Expected Performance
-
-- **Dice Coefficient**: ~0.55-0.62 on IXI test set (depends on vessel definition)
-- **Training time**: ~24-48 hours per fold (NVIDIA A100/V100)
-- **Memory**: ~16-24 GB GPU RAM
-
-
-## Contact
-
-For questions or collaboration: [neil-agarwal24@users.noreply.github.com]
+### Runtime Patches
+Instead of editing installed nnU-Net files, `nnunet_patches.py` applies two fixes at import time:
+- **PolyLR patch**: PyTorch 2.7 removed the `verbose` parameter from LR schedulers
+- **Blosc2 patch**: Enables reading `.b2nd` format preprocessed data
 
 ## Acknowledgments
 
-- Original anat2vessels implementation: Gilmore et al., 2025
+- Original anat2vessels: Gilmore et al., 2025
 - nnU-Net framework: Isensee et al., 2021
 - clDice loss: Shit et al., 2021 (CVPR)
