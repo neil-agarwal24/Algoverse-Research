@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Plot comparison of old (dice~0.26) vs current v4 training runs."""
 
+import argparse
 import re
 import matplotlib
 matplotlib.use('agg')
@@ -83,7 +84,11 @@ def parse_log(log_path):
 
 
 # Parse both logs
-base = "/home/ubuntu/COSTA-NEW/nnUNet_results/Dataset003_BrainVessels568/nnUNetTrainerCLDicePseudoDice__nnUNetResEncUNetPlans__3d_fullres"
+parser = argparse.ArgumentParser(description='Plot training comparison')
+parser.add_argument('--data', required=True, help='Path to data root (COSTA-NEW)')
+args = parser.parse_args()
+
+base = f"{args.data}/nnUNet_results/Dataset003_BrainVessels568/nnUNetTrainerCLDicePseudoDice__nnUNetResEncUNetPlans__3d_fullres"
 
 old = parse_log(f"{base}/fold_0_old_dice026/training_log_2026_2_3_06_27_32.txt")
 v4 = parse_log(f"{base}/fold_0/training_log_2026_2_15_19_59_23.txt")
@@ -181,7 +186,7 @@ fig.text(0.5, 0.01, textstr, fontsize=11, fontfamily='monospace',
          bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
 
 plt.tight_layout(rect=[0, 0.08, 1, 0.96])
-out_path = "/home/ubuntu/COSTA-NEW/training_comparison.png"
+out_path = f"{args.data}/training_comparison.png"
 fig.savefig(out_path, dpi=150, bbox_inches='tight')
 print(f"\nSaved to: {out_path}")
 plt.close()

@@ -1,22 +1,18 @@
 # ============================================================
-# DATA — tracked in COSTA-NEW, NOT in this repo
+# DATA — all data lives in COSTA-NEW, not in this repo
 # ============================================================
-# Large preprocessed data (55GB+ of .b2nd files)
-nnUNet_preprocessed/*/nnUNetPlans_2d/
-nnUNet_preprocessed/*/nnUNetPlans_3d_fullres/
-nnUNet_preprocessed/*/gt_segmentations/
-# Raw NIfTI images
-nnUNet_raw/*/imagesTr/
-nnUNet_raw/*/imagesTs/
-nnUNet_raw/*/labelsTr/
-
-# ============================================================  
-# TRAINING OUTPUTS — generated at runtime, not tracked
-# ============================================================
-nnUNet_results/*/nnUNet*__*/fold_*/checkpoint_*.pth
-nnUNet_results/*/nnUNet*__*/fold_*/progress.png
-nnUNet_results/*/nnUNet*__*/fold_*/training_log_*.txt
-nnUNet_results/*/nnUNet*__*/fold_*/debug.json
+nnUNet_preprocessed/
+nnUNet_raw/
+nnUNet_results/
+splits/
+splits_568/
+splits_568_v3/
+test_labels/
+test_labels_568/
+test_labels_568_v3/
+costa_inference/
+*.nii.gz
+*.b2nd
 
 # ============================================================
 # PYTHON
