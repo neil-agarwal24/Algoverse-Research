@@ -75,17 +75,22 @@ def run_training(args):
     dataset_name = maybe_convert_to_dataset_name(args.dataset_id)
     preprocessed_folder = join(preprocessed_path, dataset_name)
 
+    # Sync config files from repo to data dir if missing
+    repo_configs = join(_repo_root, 'configs')
+    config_files = [args.plans + '.json', 'dataset.json', 'dataset_fingerprint.json', 'splits_final.json']
+    for cfg_name in config_files:
+        target = join(preprocessed_folder, cfg_name)
+        source = join(repo_configs, cfg_name)
+        if not isfile(target) and isfile(source):
+            import shutil
+            os.makedirs(preprocessed_folder, exist_ok=True)
+            shutil.copy2(source, target)
+            print(f"Synced config from repo: {cfg_name}")
+
     plans_file = join(preprocessed_folder, args.plans + '.json')
     if not isfile(plans_file):
-        # Try loading from repo's metadata copy
-        repo_plans = join(_repo_root, 'nnUNet_preprocessed', dataset_name, args.plans + '.json')
-        if isfile(repo_plans):
-            import shutil
-            os.makedirs(os.path.dirname(plans_file), exist_ok=True)
-            shutil.copy2(repo_plans, plans_file)
-            print(f"Copied plans from repo: {repo_plans} -> {plans_file}")
-        else:
-            raise FileNotFoundError(f"Plans file not found: {plans_file}")
+        raise FileNotFoundError(f"Plans file not found: {plans_file}\n"
+                                f"Also checked repo configs: {join(repo_configs, args.plans + '.json')}")
 
     plans = load_json(plans_file)
     dataset_json = load_json(join(preprocessed_folder, 'dataset.json'))
