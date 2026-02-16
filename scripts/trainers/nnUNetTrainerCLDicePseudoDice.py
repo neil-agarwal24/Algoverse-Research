@@ -168,13 +168,13 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
         # Implemented via force_boundary_sampling=True in get_label_manager()
         self.weight_ce = 1.0
         self.weight_dice = 1.0
-        self.weight_cldice = 0.5  # clDice for topology-preserving vessel segmentation
-        self.cldice_num_iter = 5  # Soft-skeleton iterations for clDice
+        self.weight_cldice = 0.5  # clDice enabled for topology-preserving vessel segmentation
+        self.cldice_num_iter = 5  # Iterations for soft skeletonization
         # =======================================================
         
         # Early stopping configuration
-        self.early_stopping_patience = 50 
-        self.early_stopping_min_epochs = 200 
+        self.early_stopping_patience = 75 
+        self.early_stopping_min_epochs = 300 
         self.early_stopping_counter = 0
         self.early_stopping_best_ema = None
         
@@ -191,6 +191,7 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
         else:
             self.print_to_log_file(f"clDice: DISABLED (weight=0.0)")
         self.print_to_log_file(f"Early stopping: patience={self.early_stopping_patience}, min_epochs={self.early_stopping_min_epochs}")
+        self.print_to_log_file(f"NOTE: batch_dice forced to True for stable gradients with class imbalance")
         self.print_to_log_file("=" * 60)
     
     def get_label_manager(self):
@@ -203,14 +204,20 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
 
     def _build_loss(self):
         """
-        Build combined CE + Dice loss (clDice disabled via weight=0).
-        Optionally uses class weights for CE loss if present in dataset.json.
+        Build combined CE + Dice + clDice loss.
+        
+        Key tuning decisions:
+        - CE class weight CAPPED at 8.0 (dataset.json may have ~20, which is too aggressive
+          and causes over-prediction of vessel voxels, tanking precision)
+        - batch_dice forced to True for stable gradients with small batch + class imbalance
+        - clDice enabled (weight=0.5) for topology preservation in thin vessels
         """
         if self.label_manager.has_regions:
             raise NotImplementedError("clDice loss not implemented for region-based training")
         
-        # Load class weights from dataset.json if available
+        # Load class weights from dataset.json if available, but CAP at max_ce_weight
         ce_kwargs = {}
+        max_ce_weight = 8.0  # Cap vessel weight — 20x is too aggressive, hurts precision
         class_weights = self.dataset_json.get('class_weights', None)
         
         if class_weights is not None:
@@ -219,24 +226,32 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
                 self.print_to_log_file(f"WARNING: Invalid class_weights format in dataset.json (expected list of 2 values, got {class_weights})")
                 self.print_to_log_file("Using unweighted CE loss")
             else:
-                # Convert to tensor on correct device and dtype
-                weight_tensor = torch.tensor(class_weights, device=self.device, dtype=torch.float32)
+                # Cap the vessel class weight to avoid over-prediction
+                capped_weights = [class_weights[0], min(class_weights[1], max_ce_weight)]
+                if class_weights[1] > max_ce_weight:
+                    self.print_to_log_file(f"CE class weight capped: {class_weights[1]:.2f} -> {max_ce_weight:.1f} "
+                                           f"(original too aggressive, hurts precision)")
+                weight_tensor = torch.tensor(capped_weights, device=self.device, dtype=torch.float32)
                 ce_kwargs['weight'] = weight_tensor
-                self.print_to_log_file(f"Using class weights for CE loss: {class_weights}")
-                self.print_to_log_file(f"  Background: {class_weights[0]:.4f}, Vessel: {class_weights[1]:.4f}")
+                self.print_to_log_file(f"Using class weights for CE loss: {capped_weights}")
+                self.print_to_log_file(f"  Background: {capped_weights[0]:.4f}, Vessel: {capped_weights[1]:.4f}")
         else:
             self.print_to_log_file("No class weights found in dataset.json - using unweighted CE loss")
+        
+        # Force batch_dice=True for stable gradients with class imbalance + small batch
+        use_batch_dice = True
+        self.print_to_log_file(f"batch_dice forced to True (was {self.configuration_manager.batch_dice} in plans)")
         
         # Create the combined loss
         loss = DC_and_clDice_loss(
             soft_dice_kwargs={
-                'batch_dice': self.configuration_manager.batch_dice,
+                'batch_dice': use_batch_dice,
                 'smooth': 1e-5,
                 'do_bg': False,
                 'ddp': self.is_ddp
             },
             cldice_kwargs={
-                'batch_dice': self.configuration_manager.batch_dice,
+                'batch_dice': use_batch_dice,
                 'smooth': 1e-5,
                 'do_bg': False,
                 'num_iter': self.cldice_num_iter
@@ -258,65 +273,6 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
         
         return loss
     
-    def validation_step(self, batch: dict) -> dict:
-        """Override to fix deep-supervision indexing for validation.
-
-        Base nnUNetTrainer.validation_step always does output=output[0],
-        assuming deep supervision. When deep supervision is disabled,
-        output is a single tensor and [0] selects the first batch sample
-        instead of the first scale — breaking all validation metrics.
-        """
-        data = batch['data']
-        target = batch['target']
-
-        data = data.to(self.device, non_blocking=True)
-        if isinstance(target, list):
-            target = [i.to(self.device, non_blocking=True) for i in target]
-        else:
-            target = target.to(self.device, non_blocking=True)
-
-        with autocast(self.device.type, enabled=True) if self.device.type == 'cuda' else dummy_context():
-            output = self.network(data)
-            del data
-            l = self.loss(output, target)
-
-        # Only index into list if deep supervision is on
-        if self.enable_deep_supervision:
-            output = output[0]
-            target = target[0]
-
-        axes = [0] + list(range(2, len(output.shape)))
-
-        if self.label_manager.has_regions:
-            predicted_segmentation_onehot = (torch.sigmoid(output) > 0.5).long()
-        else:
-            output_seg = output.argmax(1)[:, None]
-            predicted_segmentation_onehot = torch.zeros(output.shape, device=output.device, dtype=torch.float32)
-            predicted_segmentation_onehot.scatter_(1, output_seg, 1)
-            del output_seg
-
-        if self.label_manager.has_ignore_label:
-            if not self.label_manager.has_regions:
-                mask = (target != self.label_manager.ignore_label).float()
-                target[target == self.label_manager.ignore_label] = 0
-            else:
-                mask = 1 - target[:, -1:]
-                target = target[:, :-1]
-        else:
-            mask = None
-
-        tp, fp, fn, _ = get_tp_fp_fn_tn(predicted_segmentation_onehot, target, axes=axes, mask=mask)
-
-        tp_hard = tp.detach().cpu().numpy()
-        fp_hard = fp.detach().cpu().numpy()
-        fn_hard = fn.detach().cpu().numpy()
-        if not self.label_manager.has_regions:
-            tp_hard = tp_hard[1:]
-            fp_hard = fp_hard[1:]
-            fn_hard = fn_hard[1:]
-
-        return {'loss': l.detach().cpu().numpy(), 'tp_hard': tp_hard, 'fp_hard': fp_hard, 'fn_hard': fn_hard}
-
     def on_train_epoch_start(self):
         """Reset accumulators at the start of each training epoch."""
         super().on_train_epoch_start()
