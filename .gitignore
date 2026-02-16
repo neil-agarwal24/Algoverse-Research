@@ -1,24 +1,39 @@
-# Large data files
+# ============================================================
+# DATA — tracked in COSTA-NEW, NOT in this repo
+# ============================================================
+# Large preprocessed data (55GB+ of .b2nd files)
 nnUNet_preprocessed/*/nnUNetPlans_2d/
 nnUNet_preprocessed/*/nnUNetPlans_3d_fullres/
 nnUNet_preprocessed/*/gt_segmentations/
+# Raw NIfTI images
 nnUNet_raw/*/imagesTr/
 nnUNet_raw/*/imagesTs/
 nnUNet_raw/*/labelsTr/
 
-# Training outputs (checkpoints are huge)
-nnUNet_results/*/nnUNetTrainerVNetCLDice__*/fold_*/checkpoint_*.pth
-nnUNet_results/*/nnUNetTrainerVNetCLDice__*/fold_*/progress.png
+# ============================================================  
+# TRAINING OUTPUTS — generated at runtime, not tracked
+# ============================================================
+nnUNet_results/*/nnUNet*__*/fold_*/checkpoint_*.pth
+nnUNet_results/*/nnUNet*__*/fold_*/progress.png
+nnUNet_results/*/nnUNet*__*/fold_*/training_log_*.txt
+nnUNet_results/*/nnUNet*__*/fold_*/debug.json
 
-# Python
+# ============================================================
+# PYTHON
+# ============================================================
 __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
 .eggs/
 
-# Environment
+# ============================================================
+# MISC
+# ============================================================
 .env
 *.log
+*.pid
 .ipynb_checkpoints/
 *.py.backup
+*.nii.gz
+*.png

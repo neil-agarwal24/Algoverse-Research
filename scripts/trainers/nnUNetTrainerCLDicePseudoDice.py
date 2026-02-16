@@ -43,17 +43,39 @@ from nnunetv2.utilities.helpers import dummy_context, softmax_helper_dim1
 from torch import autocast
 from torch import distributed as dist
 
-# Import clDice loss - try nnunetv2 package first, fallback to local
-try:
-    from nnunetv2.training.loss.soft_cldice_loss import SoftclDiceLoss, DC_and_clDice_loss
-except ImportError:
-    # Fallback for development - when running from scripts/trainers/
-    import os
-    import sys
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    if current_dir not in sys.path:
-        sys.path.insert(0, current_dir)
-    from soft_cldice_loss import SoftclDiceLoss, DC_and_clDice_loss
+# Augmentation imports for overriding get_training_transforms
+from typing import Union, Tuple
+from batchgenerators.transforms.abstract_transforms import AbstractTransform
+from batchgenerators.transforms.color_transforms import (
+    BrightnessMultiplicativeTransform, ContrastAugmentationTransform, GammaTransform
+)
+from batchgenerators.transforms.noise_transforms import GaussianNoiseTransform, GaussianBlurTransform
+from batchgenerators.transforms.resample_transforms import SimulateLowResolutionTransform
+from batchgenerators.transforms.spatial_transforms import SpatialTransform, MirrorTransform
+from batchgenerators.transforms.utility_transforms import (
+    RemoveLabelTransform, RenameTransform, NumpyToTensor
+)
+from batchgenerators.transforms.abstract_transforms import Compose
+from nnunetv2.training.data_augmentation.custom_transforms.transforms_for_dummy_2d import (
+    Convert2DTo3DTransform, Convert3DTo2DTransform
+)
+from nnunetv2.training.data_augmentation.custom_transforms.masking import MaskTransform
+from nnunetv2.training.data_augmentation.custom_transforms.deep_supervision_donwsampling import \
+    DownsampleSegForDSTransform2
+from nnunetv2.training.data_augmentation.custom_transforms.cascade_transforms import (
+    MoveSegAsOneHotToData, ApplyRandomBinaryOperatorTransform,
+    RemoveRandomConnectedComponentFromOneHotEncodingTransform
+)
+from nnunetv2.training.data_augmentation.custom_transforms.region_based_training import \
+    ConvertSegmentationToRegionsTransform
+
+# Import clDice loss — always use local copy (no library modifications)
+import os as _os
+import sys as _sys
+_trainers_dir = _os.path.dirname(_os.path.abspath(__file__))
+if _trainers_dir not in _sys.path:
+    _sys.path.insert(0, _trainers_dir)
+from soft_cldice_loss import SoftclDiceLoss, DC_and_clDice_loss
 
 class nnUNetLoggerCLDice(nnUNetLogger):
     """
@@ -144,8 +166,10 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
     """
     
     def __init__(self, plans: dict, configuration: str, fold: int, dataset_json: dict,
-                 device: torch.device = torch.device('cuda')):
-        super().__init__(plans, configuration, fold, dataset_json, device)
+                 unpack_dataset: bool = True, device: torch.device = torch.device('cuda')):
+        super().__init__(plans=plans, configuration=configuration, fold=fold,
+                         dataset_json=dataset_json, unpack_dataset=unpack_dataset,
+                         device=device)
         
         # Replace logger with our extended version
         self.logger = nnUNetLoggerCLDice()
@@ -156,25 +180,40 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
         self.train_fn_accumulator = []
 
         # =======================================================
-        # MENTOR'S PLAN IMPLEMENTATION:
+        # MAJOR IMPROVEMENTS FOR DICE 0.19 -> 0.4+
         # =======================================================
         
-        # 1. LESION-AWARE SAMPLING: Set to 50% (0.50)
-        # Ensures small vessels aren't missed while 50% stays random to avoid overfitting.
-        self.oversample_foreground_percent = 0.50
+        # 1. AGGRESSIVE FOREGROUND OVERSAMPLING: 67%
+        # Vessels are ~5% of voxels. Need many more vessel-containing patches.
+        self.oversample_foreground_percent = 0.67
 
-        # 2. BOUNDARY-AWARE SAMPLING (not loss):
-        # Biases patch sampling toward vessel boundaries where segmentation is hardest.
-        # Implemented via force_boundary_sampling=True in get_label_manager()
+        # 2. LOSS WEIGHTS
         self.weight_ce = 1.0
         self.weight_dice = 1.0
-        self.weight_cldice = 0.5  # clDice enabled for topology-preserving vessel segmentation
-        self.cldice_num_iter = 5  # Iterations for soft skeletonization
+        # clDice with LINEAR WARMUP to avoid gradient instability early on
+        self.weight_cldice_target = 0.5  # Final clDice weight
+        self.weight_cldice = 0.0  # Start OFF, ramp up gradually
+        self.cldice_ramp_start = 30   # Start ramping at epoch 30
+        self.cldice_ramp_end = 80     # Full weight by epoch 80
+        self.cldice_num_iter = 10  # More iterations = better skeleton approximation in 3D
+        self.enable_deep_supervision = True
+        
+        # 3. OPTIMIZER: AdamW (better convergence than SGD for medical imaging)
+        self.initial_lr = 3e-4  # AdamW sweet spot (lower than SGD's 1e-2)
+        self.weight_decay = 1e-4  # Stronger regularization than SGD's 3e-5
+        self.adamw_betas = (0.9, 0.999)
+        
+        # 4. STANDARD TRAINING PER EPOCH (batch 4 already doubles data/epoch)
+        self.num_iterations_per_epoch = 250
+        self.num_val_iterations_per_epoch = 50
+        
+        # 5. LONGER TRAINING
+        self.num_epochs = 1000  # Standard nnUNet length
         # =======================================================
         
-        # Early stopping configuration
-        self.early_stopping_patience = 75 
-        self.early_stopping_min_epochs = 300 
+        # Early stopping configuration — generous patience
+        self.early_stopping_patience = 100
+        self.early_stopping_min_epochs = 250
         self.early_stopping_counter = 0
         self.early_stopping_best_ema = None
         
@@ -184,23 +223,148 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
         self.print_to_log_file("=" * 60)
         self.print_to_log_file(f"Trainer: {self.__class__.__name__}")
         self.print_to_log_file(f"Foreground oversampling: {self.oversample_foreground_percent * 100:.1f}%")
-        self.print_to_log_file(f"Boundary-aware sampling: Enabled (via force_boundary_sampling=True)")
-        self.print_to_log_file(f"Loss weights: CE={self.weight_ce:.1f}, Dice={self.weight_dice:.1f}, clDice={self.weight_cldice:.1f}")
-        if self.weight_cldice > 0:
-            self.print_to_log_file(f"clDice iterations: {self.cldice_num_iter}")
-        else:
-            self.print_to_log_file(f"clDice: DISABLED (weight=0.0)")
+        self.print_to_log_file(f"Optimizer: AdamW (lr={self.initial_lr}, wd={self.weight_decay}, betas={self.adamw_betas})")
+        self.print_to_log_file(f"LR schedule: CosineAnnealingLR (T_max={self.num_epochs}, eta_min=1e-7)")
+        self.print_to_log_file(f"Loss weights: CE={self.weight_ce:.1f}, Dice={self.weight_dice:.1f}")
+        self.print_to_log_file(f"clDice: warmup {self.cldice_ramp_start}->{self.cldice_ramp_end} epochs, target={self.weight_cldice_target}, num_iter={self.cldice_num_iter}")
+        self.print_to_log_file(f"Training: {self.num_iterations_per_epoch} steps/epoch, {self.num_epochs} max epochs")
+        self.print_to_log_file(f"Patch size: [128, 256, 256] (~2.4x more context than [96, 192, 192])")
+        self.print_to_log_file(f"Augmentation: STRONGER rotation/scale/noise (vessel-optimized)")
         self.print_to_log_file(f"Early stopping: patience={self.early_stopping_patience}, min_epochs={self.early_stopping_min_epochs}")
-        self.print_to_log_file(f"NOTE: batch_dice forced to True for stable gradients with class imbalance")
+        self.print_to_log_file(f"batch_dice forced to True")
         self.print_to_log_file("=" * 60)
     
-    def get_label_manager(self):
-        from nnunetv2.imageio.label_manager import LabelManager
-        # This tells nnU-Net to treat the boundaries as the "Area of Interest"
-        return LabelManager(self.label_manager.label_dict, 
-                            self.label_manager.has_ignore_label,
-                            self.label_manager.ignore_label,
-                            force_boundary_sampling=True) # <--- This is Boundary Sampling
+    # NOTE: get_label_manager removed — uses wrong import path for nnUNet v2.1
+    # and LabelManager constructor doesn't accept force_boundary_sampling.
+    # Boundary sampling is not supported via this mechanism in v2.1.
+
+    def configure_optimizers(self):
+        """AdamW + CosineAnnealingLR — better convergence than SGD + PolyLR.
+        
+        AdamW benefits:
+        - Per-parameter adaptive learning rates → handles heterogeneous gradients
+          from CE (large, stable) + Dice (small, noisy) + clDice (sparse, high variance)
+        - Decoupled weight decay → proper regularization independent of LR
+        - Faster convergence → especially important with class imbalance
+        
+        CosineAnnealing benefits:
+        - Smooth, gradual LR decay → no sharp drops like PolyLR
+        - Matches well with clDice warmup schedule
+        """
+        optimizer = torch.optim.AdamW(
+            self.network.parameters(),
+            lr=self.initial_lr,
+            weight_decay=self.weight_decay,
+            betas=self.adamw_betas
+        )
+        lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=self.num_epochs,
+            eta_min=1e-7
+        )
+        return optimizer, lr_scheduler
+
+    @staticmethod
+    def get_training_transforms(patch_size: Union[np.ndarray, Tuple[int]],
+                                rotation_for_DA: dict,
+                                deep_supervision_scales: Union[List, Tuple],
+                                mirror_axes: Tuple[int, ...],
+                                do_dummy_2d_data_aug: bool,
+                                order_resampling_data: int = 3,
+                                order_resampling_seg: int = 1,
+                                border_val_seg: int = -1,
+                                use_mask_for_norm: List[bool] = None,
+                                is_cascaded: bool = False,
+                                foreground_labels: Union[Tuple[int, ...], List[int]] = None,
+                                regions: List[Union[List[int], Tuple[int, ...], int]] = None,
+                                ignore_label: int = None) -> AbstractTransform:
+        """Stronger data augmentation tuned for thin vessel segmentation.
+        
+        Changes vs nnUNet defaults:
+        - Rotation probability: 0.2 → 0.3 (more orientation diversity)
+        - Scale probability: 0.2 → 0.3 (more scale invariance)
+        - Scale range: (0.7, 1.4) → (0.65, 1.6) (wider range for vessels)
+        - Gaussian noise: p=0.1 → p=0.15 (more robustness to image noise)
+        - Gaussian blur: p=0.2 → p=0.25 (simulate partial volume effects)
+        - Brightness: p=0.15 → p=0.20 (handle MRI intensity variation)
+        - Contrast: p=0.15 → p=0.20 (handle scanner differences)
+        - Gamma: stronger (more intensity augmentation)
+        """
+        tr_transforms = []
+        if do_dummy_2d_data_aug:
+            ignore_axes = (0,)
+            tr_transforms.append(Convert3DTo2DTransform())
+            patch_size_spatial = patch_size[1:]
+        else:
+            patch_size_spatial = patch_size
+            ignore_axes = None
+
+        tr_transforms.append(SpatialTransform(
+            patch_size_spatial, patch_center_dist_from_border=None,
+            do_elastic_deform=False, alpha=(0, 0), sigma=(0, 0),
+            do_rotation=True, angle_x=rotation_for_DA['x'], angle_y=rotation_for_DA['y'], angle_z=rotation_for_DA['z'],
+            p_rot_per_axis=1,
+            do_scale=True, scale=(0.65, 1.6),  # Wider range: was (0.7, 1.4)
+            border_mode_data="constant", border_cval_data=0, order_data=order_resampling_data,
+            border_mode_seg="constant", border_cval_seg=border_val_seg, order_seg=order_resampling_seg,
+            random_crop=False,
+            p_el_per_sample=0,
+            p_scale_per_sample=0.3,  # Was 0.2
+            p_rot_per_sample=0.3,    # Was 0.2
+            independent_scale_for_each_axis=False
+        ))
+
+        if do_dummy_2d_data_aug:
+            tr_transforms.append(Convert2DTo3DTransform())
+
+        tr_transforms.append(GaussianNoiseTransform(p_per_sample=0.15))  # Was 0.1
+        tr_transforms.append(GaussianBlurTransform((0.5, 1.), different_sigma_per_channel=True,
+                                                   p_per_sample=0.25, p_per_channel=0.5))  # Was 0.2
+        tr_transforms.append(BrightnessMultiplicativeTransform(multiplier_range=(0.70, 1.30),
+                                                              p_per_sample=0.20))  # Was (0.75,1.25) p=0.15
+        tr_transforms.append(ContrastAugmentationTransform(p_per_sample=0.20))  # Was 0.15
+        tr_transforms.append(SimulateLowResolutionTransform(zoom_range=(0.5, 1), per_channel=True,
+                                                            p_per_channel=0.5,
+                                                            order_downsample=0, order_upsample=3,
+                                                            p_per_sample=0.25,
+                                                            ignore_axes=ignore_axes))
+        tr_transforms.append(GammaTransform((0.7, 1.5), True, True, retain_stats=True, p_per_sample=0.15))  # Was 0.1
+        tr_transforms.append(GammaTransform((0.7, 1.5), False, True, retain_stats=True, p_per_sample=0.3))
+
+        if mirror_axes is not None and len(mirror_axes) > 0:
+            tr_transforms.append(MirrorTransform(mirror_axes))
+
+        if use_mask_for_norm is not None and any(use_mask_for_norm):
+            tr_transforms.append(MaskTransform([i for i in range(len(use_mask_for_norm)) if use_mask_for_norm[i]],
+                                               mask_idx_in_seg=0, set_outside_to=0))
+
+        tr_transforms.append(RemoveLabelTransform(-1, 0))
+
+        if is_cascaded:
+            assert foreground_labels is not None, 'We need foreground_labels for cascade augmentations'
+            tr_transforms.append(MoveSegAsOneHotToData(1, foreground_labels, 'seg', 'data'))
+            tr_transforms.append(ApplyRandomBinaryOperatorTransform(
+                channel_idx=list(range(-len(foreground_labels), 0)),
+                p_per_sample=0.4, key="data", strel_size=(1, 8), p_per_label=1))
+            tr_transforms.append(
+                RemoveRandomConnectedComponentFromOneHotEncodingTransform(
+                    channel_idx=list(range(-len(foreground_labels), 0)),
+                    key="data", p_per_sample=0.2, fill_with_other_class_p=0,
+                    dont_do_if_covers_more_than_x_percent=0.15))
+
+        tr_transforms.append(RenameTransform('seg', 'target', True))
+
+        if regions is not None:
+            tr_transforms.append(ConvertSegmentationToRegionsTransform(
+                list(regions) + [ignore_label] if ignore_label is not None else regions,
+                'target', 'target'))
+
+        if deep_supervision_scales is not None:
+            tr_transforms.append(DownsampleSegForDSTransform2(deep_supervision_scales, 0,
+                                                              input_key='target', output_key='target'))
+        tr_transforms.append(NumpyToTensor(['data', 'target'], 'float'))
+        tr_transforms = Compose(tr_transforms)
+        return tr_transforms
 
     def _build_loss(self):
         """
@@ -217,7 +381,7 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
         
         # Load class weights from dataset.json if available, but CAP at max_ce_weight
         ce_kwargs = {}
-        max_ce_weight = 8.0  # Cap vessel weight — 20x is too aggressive, hurts precision
+        max_ce_weight = 5.0  # Cap vessel weight — original 19.9x is way too aggressive
         class_weights = self.dataset_json.get('class_weights', None)
         
         if class_weights is not None:
@@ -229,8 +393,7 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
                 # Cap the vessel class weight to avoid over-prediction
                 capped_weights = [class_weights[0], min(class_weights[1], max_ce_weight)]
                 if class_weights[1] > max_ce_weight:
-                    self.print_to_log_file(f"CE class weight capped: {class_weights[1]:.2f} -> {max_ce_weight:.1f} "
-                                           f"(original too aggressive, hurts precision)")
+                    self.print_to_log_file(f"CE class weight capped: {class_weights[1]:.2f} -> {max_ce_weight:.1f}")
                 weight_tensor = torch.tensor(capped_weights, device=self.device, dtype=torch.float32)
                 ce_kwargs['weight'] = weight_tensor
                 self.print_to_log_file(f"Using class weights for CE loss: {capped_weights}")
@@ -274,11 +437,34 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
         return loss
     
     def on_train_epoch_start(self):
-        """Reset accumulators at the start of each training epoch."""
+        """Reset accumulators and update clDice warmup."""
         super().on_train_epoch_start()
         self.train_tp_accumulator = []
         self.train_fp_accumulator = []
         self.train_fn_accumulator = []
+        
+        # clDice linear warmup
+        if self.current_epoch < self.cldice_ramp_start:
+            current_cldice_weight = 0.0
+        elif self.current_epoch < self.cldice_ramp_end:
+            progress = (self.current_epoch - self.cldice_ramp_start) / (self.cldice_ramp_end - self.cldice_ramp_start)
+            current_cldice_weight = self.weight_cldice_target * progress
+        else:
+            current_cldice_weight = self.weight_cldice_target
+        
+        # Update the loss weight (access inner loss if wrapped in DeepSupervisionWrapper)
+        if hasattr(self.loss, 'loss'):
+            # DeepSupervisionWrapper
+            self.loss.loss.weight_cldice = current_cldice_weight
+        elif hasattr(self.loss, 'weight_cldice'):
+            self.loss.weight_cldice = current_cldice_weight
+        
+        if self.current_epoch == self.cldice_ramp_start:
+            self.print_to_log_file(f"clDice warmup STARTING (epoch {self.current_epoch})")
+        if self.current_epoch == self.cldice_ramp_end:
+            self.print_to_log_file(f"clDice FULLY ACTIVE at weight={self.weight_cldice_target}")
+        elif self.current_epoch > self.cldice_ramp_start and self.current_epoch < self.cldice_ramp_end and self.current_epoch % 10 == 0:
+            self.print_to_log_file(f"clDice weight: {current_cldice_weight:.3f}")
     
     def train_step(self, batch: dict) -> dict:
         """Train step with pseudo dice computation for monitoring."""
@@ -300,12 +486,12 @@ class nnUNetTrainerCLDicePseudoDice(nnUNetTrainer):
         if self.grad_scaler is not None:
             self.grad_scaler.scale(l).backward()
             self.grad_scaler.unscale_(self.optimizer)
-            torch.nn.utils.clip_grad_norm_(self.network.parameters(), 12)
+            torch.nn.utils.clip_grad_norm_(self.network.parameters(), 1.0)  # Tighter clipping for AdamW
             self.grad_scaler.step(self.optimizer)
             self.grad_scaler.update()
         else:
             l.backward()
-            torch.nn.utils.clip_grad_norm_(self.network.parameters(), 12)
+            torch.nn.utils.clip_grad_norm_(self.network.parameters(), 1.0)  # Tighter clipping for AdamW
             self.optimizer.step()
         
         # Compute pseudo dice stats for training monitoring
